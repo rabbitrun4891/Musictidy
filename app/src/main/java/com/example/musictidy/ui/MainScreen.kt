@@ -743,8 +743,7 @@ private fun TrackListSection(
     onOpenBatchEdit: () -> Unit,
     onBatchAutoTag: () -> Unit,
     onBatchAddToPlaylist: () -> Unit,
-    onCreatePlaylist: () -> Unit,
-    onDeletePlaylist: (String) -> Unit,
+    isPlaylistView: Boolean,
     onRemoveFromPlaylist: (String) -> Unit
 ) {
     val filtered = remember(tracks, state.searchQuery) {
