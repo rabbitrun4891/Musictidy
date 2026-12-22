@@ -1,0 +1,288 @@
+package com.example.musictidy.data
+
+import android.content.Context
+import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
+import android.os.Environment
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileInputStream
+import java.security.MessageDigest
+import kotlin.math.abs
+
+class MusicRepository(private val context: Context) {
+
+    private val audioExtensions = setOf("mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "wma")
+
+    suspend fun scanAllMusic(
+        onProgress: (scannedCount: Int) -> Unit
+    ): List<TrackItem> = withContext(Dispatchers.IO) {
+        val root = Environment.getExternalStorageDirectory()
+        val found = mutableListOf<File>()
+
+        collectAudioFiles(root, found)
+
+        val tracks = mutableListOf<TrackItem>()
+        val retriever = MediaMetadataRetriever()
+        try {
+            found.forEachIndexed { index, file ->
+                val track = readTrackMetadata(file, retriever)
+                if (track != null) tracks.add(track)
+                if (index % 10 == 0 || index == found.lastIndex) {
+                    onProgress(index + 1)
+                }
+            }
+        } finally {
+            runCatching { retriever.release() }
+        }
+        tracks.sortedBy { it.name.lowercase() }
+    }
+
+    private fun collectAudioFiles(dir: File, out: MutableList<File>) {
+        if (!dir.exists() || !dir.canRead()) return
+        val name = dir.name
+        // Skip system/hidden/app-private directories
+        if (name.startsWith(".") || name.equals("Android", ignoreCase = true)) return
+
+        val children = dir.listFiles() ?: return
+        for (child in children) {
+            if (child.isDirectory) {
+                collectAudioFiles(child, out)
+            } else if (child.isFile && child.length() > 0L) {
+                val ext = child.extension.lowercase()
+                if (ext in audioExtensions) {
+                    out.add(child)
+                }
+            }
+        }
+    }
+
+    private fun readTrackMetadata(file: File, retriever: MediaMetadataRetriever): TrackItem? {
+        var title = file.nameWithoutExtension.trim()
+        var artist = "Unknown Artist"
+        var album = "Unknown Album"
+        var durationMs = 0L
+        var trackNumber: Int? = null
+
+        try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { title = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { artist = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                ?.trim()?.takeIf { it.isNotEmpty() }?.let { album = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()?.let { durationMs = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
+                ?.substringBefore("/")?.trim()?.toIntOrNull()?.let { trackNumber = it }
+        } catch (_: Exception) {
+            // Fall back to filename if tags can't be read
+        }
+
+        return TrackItem(
+            path = file.absolutePath,
+            name = file.name,
+            sizeBytes = file.length(),
+            durationMs = durationMs,
+            title = title,
+            artist = artist,
+            album = album,
+            trackNumber = trackNumber
+        )
+    }
+
+    fun buildOrganizePlan(
+        tracks: List<TrackItem>,
+        pattern: RenamePattern,
+        organizeIntoFolders: Boolean
+    ): List<OrganizeChange> {
+        val musicRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+        val reservedPaths = mutableSetOf<String>()
+        val changes = mutableListOf<OrganizeChange>()
+
+        for (track in tracks) {
+            val safeArtist = sanitizeSegment(track.artist)
+            val safeAlbum = sanitizeSegment(track.album)
+            val safeTitle = sanitizeSegment(track.title)
+            val trackPrefix = track.trackNumber?.let { String.format("%02d - ", it) } ?: ""
+
+            val baseName = when (pattern) {
+                RenamePattern.ARTIST_TITLE -> "$safeArtist - $safeTitle"
+                RenamePattern.TRACK_TITLE -> "$trackPrefix$safeTitle"
+                RenamePattern.ARTIST_ALBUM_TITLE -> "$safeArtist - $safeAlbum - $safeTitle"
+            }
+
+            val targetDir = if (organizeIntoFolders) {
+                File(File(musicRoot, safeArtist), safeAlbum)
+            } else {
+                track.file.parentFile ?: musicRoot
+            }
+
+            var candidate = File(targetDir, "$baseName.${track.extension}")
+            var counter = 1
+            while (
+                candidate.absolutePath != track.path &&
+                (candidate.exists() || candidate.absolutePath in reservedPaths)
+            ) {
+                candidate = File(targetDir, "$baseName ($counter).${track.extension}")
+                counter++
+            }
+            reservedPaths.add(candidate.absolutePath)
+
+            if (candidate.absolutePath != track.path) {
+                changes.add(OrganizeChange(track = track, targetPath = candidate.absolutePath))
+            }
+        }
+        return changes
+    }
+
+    suspend fun applyOrganizePlan(
+        changes: List<OrganizeChange>
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        var moved = 0
+        var failed = 0
+        val toScan = mutableListOf<String>()
+
+        for (change in changes.filter { it.selected }) {
+            val src = change.track.file
+            val dst = File(change.targetPath)
+            if (!src.exists()) {
+                failed++
+                continue
+            }
+
+            try {
+                dst.parentFile?.mkdirs()
+                val ok = src.renameTo(dst) || run {
+                    src.copyTo(dst, overwrite = false)
+                    src.delete()
+                }
+                if (ok) {
+                    moved++
+                    toScan.add(src.absolutePath)
+                    toScan.add(dst.absolutePath)
+                } else {
+                    failed++
+                }
+            } catch (_: Exception) {
+                failed++
+            }
+        }
+
+        if (toScan.isNotEmpty()) {
+            MediaScannerConnection.scanFile(context, toScan.toTypedArray(), null, null)
+        }
+        moved to failed
+    }
+
+    suspend fun findDuplicates(
+        tracks: List<TrackItem>,
+        includeSimilarByTags: Boolean
+    ): List<DuplicateGroup> = withContext(Dispatchers.IO) {
+        val groups = mutableListOf<DuplicateGroup>()
+        val usedPaths = mutableSetOf<String>()
+
+        // 1. Exact duplicates: group by file size first, then SHA-256
+        val bySize = tracks.groupBy { it.sizeBytes }.filterValues { it.size > 1 }
+        for ((_, sameSize) in bySize) {
+            val byHash = sameSize.groupBy { sha256(it.file) }
+                .filterKeys { it.isNotEmpty() }
+                .filterValues { it.size > 1 }
+
+            for ((hash, dupes) in byHash) {
+                val sorted = dupes.sortedByDescending { it.sizeBytes }
+                val keep = sorted.first()
+                val deletes = sorted.drop(1).map { it.path }.toSet()
+                groups.add(
+                    DuplicateGroup(
+                        id = "exact_$hash",
+                        reason = "Exact identical file",
+                        tracks = sorted,
+                        keepPath = keep.path,
+                        deletePaths = deletes
+                    )
+                )
+                usedPaths.addAll(dupes.map { it.path })
+            }
+        }
+
+        // 2. Likely duplicates by Artist + Title + similar duration (within 2 seconds)
+        if (includeSimilarByTags) {
+            val remaining = tracks.filter { it.path !in usedPaths }
+            val byTagKey = remaining.groupBy {
+                "${normalizeTag(it.artist)}|${normalizeTag(it.title)}"
+            }.filterValues { it.size > 1 }
+
+            for ((key, candidates) in byTagKey) {
+                if (key.endsWith("|")) continue
+                val refDuration = candidates.first().durationMs
+                val similar = candidates.filter {
+                    refDuration == 0L || it.durationMs == 0L || abs(it.durationMs - refDuration) <= 2000L
+                }
+                if (similar.size > 1) {
+                    val sorted = similar.sortedByDescending { it.sizeBytes }
+                    val keep = sorted.first()
+                    val deletes = sorted.drop(1).map { it.path }.toSet()
+                    groups.add(
+                        DuplicateGroup(
+                            id = "tag_$key",
+                            reason = "Same Artist & Title (different size/format)",
+                            tracks = sorted,
+                            keepPath = keep.path,
+                            deletePaths = deletes
+                        )
+                    )
+                }
+            }
+        }
+
+        groups
+    }
+
+    suspend fun deleteFiles(paths: Collection<String>): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        var deleted = 0
+        var failed = 0
+        val deletedPaths = mutableListOf<String>()
+
+        for (path in paths) {
+            val file = File(path)
+            if (!file.exists()) continue
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                deleted++
+                deletedPaths.add(path)
+            } else {
+                failed++
+            }
+        }
+
+        if (deletedPaths.isNotEmpty()) {
+            MediaScannerConnection.scanFile(context, deletedPaths.toTypedArray(), null, null)
+        }
+        deleted to failed
+    }
+
+    private fun sha256(file: File): String = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(16 * 1024)
+            var read: Int
+            while (fis.read(buf).also { read = it } != -1) {
+                digest.update(buf, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrDefault("")
+
+    private fun normalizeTag(raw: String): String =
+        raw.lowercase().replace(Regex("[^a-z0-9]"), "")
+
+    private fun sanitizeSegment(raw: String): String =
+        raw.replace(Regex("[\\/:*?\"<>|]"), "_")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('.')
+            .take(80)
+            .ifBlank { "Unknown" }
+}

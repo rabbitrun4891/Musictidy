@@ -1,0 +1,1 @@
+# MusicTidy ProGuard rules
