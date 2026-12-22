@@ -20,7 +20,15 @@ data class TrackItem(
 ) {
     val file: File get() = File(path)
     val extension: String get() = file.extension.lowercase().ifBlank { "mp3" }
+    val formatBadge: String get() = extension.uppercase()
 }
+
+data class TagOverride(
+    val title: String,
+    val artist: String,
+    val album: String,
+    val trackNumber: Int?
+)
 
 data class OrganizeChange(
     val track: TrackItem,
@@ -37,3 +45,22 @@ data class DuplicateGroup(
     val keepPath: String,
     val deletePaths: Set<String>
 )
+
+data class LyricLine(
+    val timeMs: Long,
+    val text: String
+)
+
+data class LyricsPayload(
+    val syncedLines: List<LyricLine> = emptyList(),
+    val plainText: String? = null,
+    val source: String = "LRCLIB",
+    val matchedTitle: String? = null,
+    val matchedArtist: String? = null,
+    val matchedAlbum: String? = null
+) {
+    val hasSynced: Boolean get() = syncedLines.isNotEmpty()
+    val hasAny: Boolean get() = hasSynced || !plainText.isNullOrBlank()
+    val hasMatchedTags: Boolean
+        get() = !matchedTitle.isNullOrBlank() || !matchedArtist.isNullOrBlank() || !matchedAlbum.isNullOrBlank()
+}

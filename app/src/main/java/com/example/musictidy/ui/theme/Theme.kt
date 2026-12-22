@@ -1,43 +1,40 @@
 package com.example.musictidy.ui.theme
 
-import android.os.Build
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF0F766E),
-    secondary = Color(0xFF475569)
-)
+// Poweramp-inspired dark OLED aesthetic
+val BgObsidian = Color(0xFF0C0E12)
+val SurfaceCharcoal = Color(0xFF151820)
+val SurfaceElevated = Color(0xFF1E222D)
+val SurfaceHighlight = Color(0xFF282D3B)
+val AccentTeal = Color(0xFF26E0C7)
+val AccentAmber = Color(0xFFFFB74D)
+val TextPrimary = Color(0xFFF3F5F8)
+val TextSecondary = Color(0xFF9AA3B2)
+val DangerCoral = Color(0xFFFF6B6B)
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFF5EEAD4),
-    secondary = Color(0xFF94A3B8)
+private val PowerampDarkColors = darkColorScheme(
+    primary = AccentTeal,
+    onPrimary = Color(0xFF04221E),
+    secondary = AccentAmber,
+    onSecondary = Color(0xFF2B1800),
+    background = BgObsidian,
+    onBackground = TextPrimary,
+    surface = SurfaceCharcoal,
+    onSurface = TextPrimary,
+    surfaceVariant = SurfaceElevated,
+    onSurfaceVariant = TextSecondary,
+    error = DangerCoral,
+    onError = Color(0xFF2D0A0A)
 )
 
 @Composable
-fun MusicTidyTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
-    content: @Composable () -> Unit
-) {
-    val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val context = LocalContext.current
-            if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        }
-        darkTheme -> DarkColors
-        else -> LightColors
-    }
-
+fun MusicTidyTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = PowerampDarkColors,
         content = content
     )
 }
