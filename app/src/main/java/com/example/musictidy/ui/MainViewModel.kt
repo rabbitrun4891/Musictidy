@@ -14,11 +14,13 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.musictidy.data.DuplicateGroup
+import com.example.musictidy.data.LibraryCategory
 import com.example.musictidy.data.LyricsPayload
 import com.example.musictidy.data.LyricsRepository
 import com.example.musictidy.data.MusicRepository
 import com.example.musictidy.data.OrganizeChange
 import com.example.musictidy.data.RenamePattern
+import com.example.musictidy.data.TrackGroup
 import com.example.musictidy.data.TrackItem
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,8 +30,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 enum class TidyTab {
-    PLAYER,
     LIBRARY,
+    PLAYER,
     ORGANIZE,
     DUPLICATES
 }
@@ -37,6 +39,9 @@ enum class TidyTab {
 data class MainUiState(
     val hasFullAccess: Boolean = false,
     val selectedTab: TidyTab = TidyTab.LIBRARY,
+    val libraryCategory: LibraryCategory = LibraryCategory.HOME,
+    val selectedGroupKey: String? = null,
+    val selectedGroupTitle: String? = null,
     val isScanning: Boolean = false,
     val scannedCount: Int = 0,
     val tracks: List<TrackItem> = emptyList(),
@@ -49,13 +54,14 @@ data class MainUiState(
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
-    // Lyrics
+    // Lyrics (autosaved automatically!)
     val showLyricsView: Boolean = false,
     val isLoadingLyrics: Boolean = false,
     val currentLyrics: LyricsPayload? = null,
     val lyricsStatus: String? = null,
-    // Editor & Multi-select
+    // Editors
     val editingTrack: TrackItem? = null,
+    val renamingFolder: TrackGroup? = null,
     val selectedPaths: Set<String> = emptySet(),
     val showBatchEditDialog: Boolean = false,
     // Organize & Dupes
@@ -81,6 +87,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     init {
         refreshPermissionState()
 
+        // Load persisted library instantly — no rescan needed every launch!
+        val cached = repository.loadCachedLibrary()
+        if (cached.isNotEmpty()) {
+            _uiState.update {
+                it.copy(
+                    tracks = cached,
+                    organizePlan = repository.buildOrganizePlan(
+                        cached,
+                        it.renamePattern,
+                        it.organizeIntoFolders
+                    )
+                )
+            }
+        }
+
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _uiState.update { it.copy(isPlaying = isPlaying) }
@@ -95,7 +116,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         })
 
-        // Smooth position ticker for seekbar & synced lyrics
         viewModelScope.launch {
             while (true) {
                 if (player.isPlaying) {
@@ -112,6 +132,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         super.onCleared()
         player.release()
     }
+
+    suspend fun loadThumbnail(path: String): Bitmap? = repository.loadAlbumArt(path, maxSizePx = 180)
 
     fun refreshPermissionState() {
         val ctx = getApplication<Application>()
@@ -130,6 +152,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selectedTab = tab) }
     }
 
+    fun openCategory(category: LibraryCategory) {
+        _uiState.update {
+            it.copy(
+                selectedTab = TidyTab.LIBRARY,
+                libraryCategory = category,
+                selectedGroupKey = null,
+                selectedGroupTitle = null,
+                selectedPaths = emptySet()
+            )
+        }
+    }
+
+    fun openGroup(group: TrackGroup) {
+        _uiState.update {
+            it.copy(
+                selectedGroupKey = group.key,
+                selectedGroupTitle = group.title,
+                selectedPaths = emptySet()
+            )
+        }
+    }
+
+    fun navigateLibraryBack(): Boolean {
+        val state = _uiState.value
+        return when {
+            state.selectedPaths.isNotEmpty() -> {
+                clearSelection(); true
+            }
+            state.selectedGroupKey != null -> {
+                _uiState.update { it.copy(selectedGroupKey = null, selectedGroupTitle = null) }; true
+            }
+            state.libraryCategory != LibraryCategory.HOME -> {
+                _uiState.update { it.copy(libraryCategory = LibraryCategory.HOME) }; true
+            }
+            else -> false
+        }
+    }
+
     fun onSearchQueryChanged(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
     }
@@ -144,9 +204,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         player.prepare()
         player.play()
 
+        val now = System.currentTimeMillis()
+        val updatedTracks = _uiState.value.tracks.map {
+            if (it.path == track.path) it.copy(lastPlayedMs = now, playCount = it.playCount + 1) else it
+        }
+        val updatedCurrent = updatedTracks.firstOrNull { it.path == track.path } ?: track
+        repository.saveCachedLibrary(updatedTracks)
+
         _uiState.update {
             it.copy(
-                currentTrack = track,
+                tracks = updatedTracks,
+                currentTrack = updatedCurrent,
                 currentArtwork = null,
                 isPlaying = true,
                 positionMs = 0L,
@@ -158,12 +226,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
-            val art = repository.loadAlbumArt(track.path)
+            val art = repository.loadAlbumArt(track.path, maxSizePx = 600)
             if (_uiState.value.currentTrack?.path == track.path) {
                 _uiState.update { it.copy(currentArtwork = art) }
             }
         }
 
+        // Automatically fetch & save .lrc lyrics with zero button tap!
         loadLyricsForCurrent(forceRefresh = false)
     }
 
@@ -187,8 +256,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (list.isEmpty()) return
         val current = _uiState.value.currentTrack
         if (_uiState.value.repeatMode == Player.REPEAT_MODE_ONE && current != null) {
-            playTrack(current, openPlayerTab = false)
-            return
+            playTrack(current, openPlayerTab = false); return
         }
         val next = if (_uiState.value.shuffleEnabled && list.size > 1) {
             list.filter { it.path != current?.path }.random()
@@ -201,8 +269,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun skipPrevious() {
         if (player.currentPosition > 3000L) {
-            seekTo(0L)
-            return
+            seekTo(0L); return
         }
         val list = _uiState.value.tracks
         if (list.isEmpty()) return
@@ -235,9 +302,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isLoadingLyrics = false,
                         currentLyrics = result,
-                        lyricsStatus = if (result == null) "No lyrics found on LRCLIB for this track." else null
+                        lyricsStatus = if (result == null) "No lyrics found on LRCLIB." else null
                     )
                 }
+            }
+        }
+    }
+
+    fun autoFetchAllLyrics() {
+        val list = _uiState.value.tracks
+        if (list.isEmpty() || _uiState.value.isBusy) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, statusMessage = "Auto-saving lyrics (0/${list.size})...") }
+            var saved = 0
+            list.forEachIndexed { idx, track ->
+                val payload = lyricsRepository.getLyrics(track, forceRefresh = false)
+                if (payload != null && payload.hasAny) saved++
+                if (idx % 3 == 0 || idx == list.lastIndex) {
+                    _uiState.update { it.copy(statusMessage = "Auto-saving lyrics (${idx + 1}/${list.size}, found $saved)...") }
+                }
+            }
+            _uiState.update {
+                it.copy(isBusy = false, statusMessage = "Lyrics auto-saved for $saved / ${list.size} tracks.")
             }
         }
     }
@@ -250,9 +336,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(editingTrack = null) }
     }
 
+    fun openFolderRename(group: TrackGroup) {
+        _uiState.update { it.copy(renamingFolder = group, errorMessage = null) }
+    }
+
+    fun dismissFolderRename() {
+        _uiState.update { it.copy(renamingFolder = null) }
+    }
+
+    fun saveFolderRename(group: TrackGroup, newFolderName: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, renamingFolder = null) }
+            repository.renameFolder(group.key, newFolderName, _uiState.value.tracks)
+                .onSuccess { updatedTracks ->
+                    _uiState.update { state ->
+                        state.copy(
+                            isBusy = false,
+                            tracks = updatedTracks,
+                            organizePlan = repository.buildOrganizePlan(updatedTracks, state.renamePattern, state.organizeIntoFolders),
+                            statusMessage = "Renamed folder to '$newFolderName'."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isBusy = false, errorMessage = err.message ?: "Folder rename failed.") }
+                }
+        }
+    }
+
     fun saveTrackEdits(
         track: TrackItem,
         newBaseFileName: String,
+        newFolderName: String,
         newTitle: String,
         newArtist: String,
         newAlbum: String,
@@ -261,42 +376,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val parsedTrackNum = trackNumberRaw.trim().toIntOrNull()
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null) }
-            val result = repository.editTrack(
+            repository.editTrack(
                 track = track,
                 newBaseFileName = newBaseFileName,
+                newFolderName = newFolderName,
                 newTitle = newTitle,
                 newArtist = newArtist,
                 newAlbum = newAlbum,
                 newTrackNumber = parsedTrackNum
-            )
-            result.onSuccess { updated ->
+            ).onSuccess { updated ->
+                val newTracks = _uiState.value.tracks.map { if (it.path == track.path) updated else it }
+                repository.saveCachedLibrary(newTracks)
                 _uiState.update { state ->
-                    val newTracks = state.tracks.map { if (it.path == track.path) updated else it }
-                    val newCurrent = if (state.currentTrack?.path == track.path) updated else state.currentTrack
-                    val newPlan = repository.buildOrganizePlan(
-                        newTracks,
-                        state.renamePattern,
-                        state.organizeIntoFolders
-                    )
                     state.copy(
                         isBusy = false,
                         editingTrack = null,
                         tracks = newTracks,
-                        currentTrack = newCurrent,
-                        organizePlan = newPlan,
-                        statusMessage = "Updated '${updated.title}'."
+                        currentTrack = if (state.currentTrack?.path == track.path) updated else state.currentTrack,
+                        organizePlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders),
+                        statusMessage = "Saved '${updated.title}'."
                     )
                 }
                 if (_uiState.value.currentTrack?.path == updated.path) {
                     loadLyricsForCurrent(forceRefresh = false)
                 }
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        errorMessage = err.message ?: "Failed to save track edits."
-                    )
-                }
+                _uiState.update { it.copy(isBusy = false, errorMessage = err.message ?: "Failed to save edits.") }
             }
         }
     }
@@ -327,33 +432,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showBatchEditDialog = false) }
     }
 
-    fun applyBatchEdit(newArtist: String, newAlbum: String) {
+    fun applyBatchEdit(
+        newTitle: String,
+        newArtist: String,
+        newAlbum: String,
+        newFolderName: String,
+        removeWords: String
+    ) {
         val selectedTracks = _uiState.value.tracks.filter { it.path in _uiState.value.selectedPaths }
         if (selectedTracks.isEmpty()) return
-        if (newArtist.isBlank() && newAlbum.isBlank()) {
-            _uiState.update { it.copy(showBatchEditDialog = false) }
-            return
-        }
-
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, showBatchEditDialog = false, statusMessage = "Updating ${selectedTracks.size} tracks...") }
-            val updatedList = repository.batchEditTags(
+            val (updatedList, count) = repository.batchEditTracks(
                 tracks = selectedTracks,
+                newTitle = newTitle,
                 newArtist = newArtist,
-                newAlbum = newAlbum
+                newAlbum = newAlbum,
+                newFolderName = newFolderName,
+                removeWords = removeWords
             )
-            val updatedByPath = updatedList.associateBy { it.path }
+            val byOldPath = selectedTracks.map { it.path }.zip(updatedList).toMap()
+            val newTracks = _uiState.value.tracks.map { byOldPath[it.path] ?: it }
+            repository.saveCachedLibrary(newTracks)
             _uiState.update { state ->
-                val newTracks = state.tracks.map { updatedByPath[it.path] ?: it }
-                val newCurrent = state.currentTrack?.let { updatedByPath[it.path] ?: it }
-                val newPlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders)
                 state.copy(
                     isBusy = false,
                     tracks = newTracks,
-                    currentTrack = newCurrent,
-                    organizePlan = newPlan,
+                    currentTrack = state.currentTrack?.let { byOldPath[it.path] ?: it },
+                    organizePlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders),
                     selectedPaths = emptySet(),
-                    statusMessage = "Updated tags on ${updatedList.size} tracks."
+                    statusMessage = "Updated $count of ${selectedTracks.size} tracks."
                 )
             }
         }
@@ -362,13 +470,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun autoUpdateCurrentFromLyrics() {
         val track = _uiState.value.currentTrack ?: return
         val lyrics = _uiState.value.currentLyrics ?: return
-        if (!lyrics.hasMatchedTags) {
-            _uiState.update { it.copy(statusMessage = "No clean tag metadata available from lyrics.") }
-            return
-        }
+        if (!lyrics.hasMatchedTags) return
         saveTrackEdits(
             track = track,
             newBaseFileName = track.file.nameWithoutExtension,
+            newFolderName = track.folderName,
             newTitle = lyrics.matchedTitle ?: track.title,
             newArtist = lyrics.matchedArtist ?: track.artist,
             newAlbum = lyrics.matchedAlbum ?: track.album,
@@ -379,42 +485,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun autoUpdateSelectedFromLyrics() {
         val selectedTracks = _uiState.value.tracks.filter { it.path in _uiState.value.selectedPaths }
         if (selectedTracks.isEmpty() || _uiState.value.isBusy) return
-
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, statusMessage = "Matching lyrics & tags (0/${selectedTracks.size})...") }
             var updatedCount = 0
-            val updatedByPath = mutableMapOf<String, TrackItem>()
+            val byOldPath = mutableMapOf<String, TrackItem>()
 
             selectedTracks.forEachIndexed { idx, track ->
                 val payload = lyricsRepository.getLyrics(track, forceRefresh = false)
                 if (payload != null && payload.hasMatchedTags) {
-                    val result = repository.editTrack(
+                    repository.editTrack(
                         track = track,
                         newBaseFileName = track.file.nameWithoutExtension,
+                        newFolderName = track.folderName,
                         newTitle = payload.matchedTitle ?: track.title,
                         newArtist = payload.matchedArtist ?: track.artist,
                         newAlbum = payload.matchedAlbum ?: track.album,
                         newTrackNumber = track.trackNumber
-                    )
-                    result.getOrNull()?.let { updated ->
-                        updatedByPath[track.path] = updated
+                    ).getOrNull()?.let { updated ->
+                        byOldPath[track.path] = updated
                         updatedCount++
                     }
                 }
-                _uiState.update { it.copy(statusMessage = "Matching lyrics & tags (${idx + 1}/${selectedTracks.size})...") }
+                _uiState.update { it.copy(statusMessage = "Auto-tagging (${idx + 1}/${selectedTracks.size})...") }
             }
 
+            val newTracks = _uiState.value.tracks.map { byOldPath[it.path] ?: it }
+            repository.saveCachedLibrary(newTracks)
             _uiState.update { state ->
-                val newTracks = state.tracks.map { updatedByPath[it.path] ?: it }
-                val newCurrent = state.currentTrack?.let { updatedByPath[it.path] ?: it }
-                val newPlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders)
                 state.copy(
                     isBusy = false,
                     tracks = newTracks,
-                    currentTrack = newCurrent,
-                    organizePlan = newPlan,
+                    currentTrack = state.currentTrack?.let { byOldPath[it.path] ?: it },
+                    organizePlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders),
                     selectedPaths = emptySet(),
-                    statusMessage = "Auto-updated $updatedCount of ${selectedTracks.size} tracks from LRCLIB lyrics."
+                    statusMessage = "Auto-updated $updatedCount of ${selectedTracks.size} tracks from LRCLIB."
                 )
             }
         }
@@ -432,54 +536,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                val tracks = repository.scanAllMusic { count ->
+                val tracks = repository.scanAllMusic(_uiState.value.tracks) { count ->
                     _uiState.update { it.copy(scannedCount = count) }
                 }
                 val state = _uiState.value
-                val plan = repository.buildOrganizePlan(
-                    tracks = tracks,
-                    pattern = state.renamePattern,
-                    organizeIntoFolders = state.organizeIntoFolders
-                )
-                val duplicates = repository.findDuplicates(
-                    tracks = tracks,
-                    includeSimilarByTags = state.includeSimilarDuplicates
-                )
+                val plan = repository.buildOrganizePlan(tracks, state.renamePattern, state.organizeIntoFolders)
+                val duplicates = repository.findDuplicates(tracks, state.includeSimilarDuplicates)
                 _uiState.update {
                     it.copy(
                         isScanning = false,
                         tracks = tracks,
                         organizePlan = plan,
                         duplicateGroups = duplicates,
-                        statusMessage = "Found ${tracks.size} tracks • ${plan.size} to organize • ${duplicates.size} duplicate groups"
+                        statusMessage = "Saved ${tracks.size} tracks • ${plan.size} to organize • ${duplicates.size} dupe groups"
                     )
                 }
             } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isScanning = false,
-                        errorMessage = e.message ?: "Scan failed."
-                    )
-                }
+                _uiState.update { it.copy(isScanning = false, errorMessage = e.message ?: "Scan failed.") }
             }
         }
     }
 
     fun onPatternChanged(pattern: RenamePattern) {
-        val plan = repository.buildOrganizePlan(
-            tracks = _uiState.value.tracks,
-            pattern = pattern,
-            organizeIntoFolders = _uiState.value.organizeIntoFolders
-        )
+        val plan = repository.buildOrganizePlan(_uiState.value.tracks, pattern, _uiState.value.organizeIntoFolders)
         _uiState.update { it.copy(renamePattern = pattern, organizePlan = plan) }
     }
 
     fun onOrganizeFoldersToggled(enabled: Boolean) {
-        val plan = repository.buildOrganizePlan(
-            tracks = _uiState.value.tracks,
-            pattern = _uiState.value.renamePattern,
-            organizeIntoFolders = enabled
-        )
+        val plan = repository.buildOrganizePlan(_uiState.value.tracks, _uiState.value.renamePattern, enabled)
         _uiState.update { it.copy(organizeIntoFolders = enabled, organizePlan = plan) }
     }
 
@@ -500,10 +584,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "Organizing files...") }
             val (moved, failed) = repository.applyOrganizePlan(selected)
             _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = "Updated $moved files" + if (failed > 0) " ($failed failed)" else "."
-                )
+                it.copy(isBusy = false, statusMessage = "Organized $moved files" + if (failed > 0) " ($failed failed)" else ".")
             }
             scanLibrary()
         }
@@ -539,10 +620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isBusy = true, statusMessage = "Deleting duplicates...") }
             val (deleted, failed) = repository.deleteFiles(toDelete)
             _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = "Deleted $deleted duplicate files" + if (failed > 0) " ($failed failed)" else "."
-                )
+                it.copy(isBusy = false, statusMessage = "Deleted $deleted duplicates" + if (failed > 0) " ($failed failed)" else ".")
             }
             scanLibrary()
         }

@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.os.Environment
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -17,13 +18,22 @@ class MusicRepository(private val context: Context) {
 
     private val audioExtensions = setOf("mp3", "m4a", "flac", "wav", "ogg", "opus", "aac", "wma")
     private val overrideStore = TagOverrideStore(context)
+    private val cacheStore = LibraryCacheStore(context)
+
+    private val artCache = object : LruCache<String, Bitmap>(80) {}
+
+    fun loadCachedLibrary(): List<TrackItem> = cacheStore.load()
+
+    fun saveCachedLibrary(tracks: List<TrackItem>) = cacheStore.save(tracks)
 
     suspend fun scanAllMusic(
+        existingTracks: List<TrackItem>,
         onProgress: (scannedCount: Int) -> Unit
     ): List<TrackItem> = withContext(Dispatchers.IO) {
         val root = Environment.getExternalStorageDirectory()
         val found = mutableListOf<File>()
         val overrides = overrideStore.loadAll()
+        val statsByPath = existingTracks.associateBy { it.path }
 
         collectAudioFiles(root, found)
 
@@ -31,7 +41,8 @@ class MusicRepository(private val context: Context) {
         val retriever = MediaMetadataRetriever()
         try {
             found.forEachIndexed { index, file ->
-                val track = readTrackMetadata(file, retriever, overrides[file.absolutePath])
+                val prev = statsByPath[file.absolutePath]
+                val track = readTrackMetadata(file, retriever, overrides[file.absolutePath], prev)
                 if (track != null) tracks.add(track)
                 if (index % 10 == 0 || index == found.lastIndex) {
                     onProgress(index + 1)
@@ -40,15 +51,29 @@ class MusicRepository(private val context: Context) {
         } finally {
             runCatching { retriever.release() }
         }
-        tracks.sortedBy { it.title.lowercase() }
+        val sorted = tracks.sortedBy { it.title.lowercase() }
+        cacheStore.save(sorted)
+        sorted
     }
 
-    suspend fun loadAlbumArt(path: String): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun loadAlbumArt(path: String, maxSizePx: Int = 360): Bitmap? = withContext(Dispatchers.IO) {
+        val cacheKey = "${path}_$maxSizePx"
+        artCache.get(cacheKey)?.let { return@withContext it }
+
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(path)
             val bytes = retriever.embeddedPicture ?: return@withContext null
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (bounds.outWidth / sample > maxSizePx * 2 || bounds.outHeight / sample > maxSizePx * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            if (bmp != null) artCache.put(cacheKey, bmp)
+            bmp
         } catch (_: Exception) {
             null
         } finally {
@@ -59,6 +84,7 @@ class MusicRepository(private val context: Context) {
     suspend fun editTrack(
         track: TrackItem,
         newBaseFileName: String,
+        newFolderName: String,
         newTitle: String,
         newArtist: String,
         newAlbum: String,
@@ -66,20 +92,29 @@ class MusicRepository(private val context: Context) {
     ): Result<TrackItem> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanBase = sanitizeSegment(newBaseFileName).ifBlank { track.file.nameWithoutExtension }
+            val cleanFolder = sanitizeSegment(newFolderName).ifBlank { track.folderName }
             val currentFile = track.file
-            val targetFile = File(currentFile.parentFile, "$cleanBase.${track.extension}")
+            val currentParent = currentFile.parentFile ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+            val targetParent = if (cleanFolder != currentParent.name && currentParent.parentFile != null) {
+                File(currentParent.parentFile, cleanFolder).apply { mkdirs() }
+            } else {
+                currentParent
+            }
+            val targetFile = File(targetParent, "$cleanBase.${track.extension}")
 
             var finalFile = currentFile
             if (targetFile.absolutePath != currentFile.absolutePath) {
-                require(!targetFile.exists()) { "A file named '${targetFile.name}' already exists." }
-                val renamed = currentFile.renameTo(targetFile)
-                require(renamed) { "Could not rename file on storage." }
+                require(!targetFile.exists()) { "A file named '${targetFile.name}' already exists in $cleanFolder." }
+                val moved = currentFile.renameTo(targetFile) || run {
+                    currentFile.copyTo(targetFile, overwrite = false)
+                    currentFile.delete()
+                }
+                require(moved) { "Could not rename/move file on storage." }
                 finalFile = targetFile
 
-                // Keep matching .lrc sidecar synced with renamed audio file
-                val oldLrc = File(currentFile.parentFile, "${currentFile.nameWithoutExtension}.lrc")
+                val oldLrc = File(currentParent, "${currentFile.nameWithoutExtension}.lrc")
                 if (oldLrc.exists()) {
-                    oldLrc.renameTo(File(currentFile.parentFile, "$cleanBase.lrc"))
+                    oldLrc.renameTo(File(targetParent, "$cleanBase.lrc"))
                 }
 
                 overrideStore.moveKey(currentFile.absolutePath, finalFile.absolutePath)
@@ -108,6 +143,8 @@ class MusicRepository(private val context: Context) {
             track.copy(
                 path = finalFile.absolutePath,
                 name = finalFile.name,
+                folderPath = finalFile.parentFile?.absolutePath ?: track.folderPath,
+                folderName = finalFile.parentFile?.name ?: cleanFolder,
                 title = cleanTitle,
                 artist = cleanArtist,
                 album = cleanAlbum,
@@ -116,28 +153,106 @@ class MusicRepository(private val context: Context) {
         }
     }
 
-    suspend fun batchEditTags(
-        tracks: List<TrackItem>,
-        newArtist: String?,
-        newAlbum: String?
-    ): List<TrackItem> = withContext(Dispatchers.IO) {
-        val cleanArtist = newArtist?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanAlbum = newAlbum?.trim()?.takeIf { it.isNotEmpty() }
+    suspend fun renameFolder(
+        folderPath: String,
+        newFolderName: String,
+        allTracks: List<TrackItem>
+    ): Result<List<TrackItem>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanName = sanitizeSegment(newFolderName)
+            val srcDir = File(folderPath)
+            require(srcDir.exists() && srcDir.isDirectory) { "Folder not found." }
+            val parent = srcDir.parentFile ?: error("Cannot rename root folder.")
+            val dstDir = File(parent, cleanName)
+            if (dstDir.absolutePath == srcDir.absolutePath) return@runCatching allTracks
+            require(!dstDir.exists()) { "A folder named '$cleanName' already exists." }
+            val ok = srcDir.renameTo(dstDir)
+            require(ok) { "Could not rename folder." }
 
-        tracks.map { track ->
-            val updatedArtist = cleanArtist ?: track.artist
-            val updatedAlbum = cleanAlbum ?: track.album
-            overrideStore.saveOverride(
-                track.path,
-                TagOverride(
-                    title = track.title,
-                    artist = updatedArtist,
-                    album = updatedAlbum,
-                    trackNumber = track.trackNumber
-                )
-            )
-            track.copy(artist = updatedArtist, album = updatedAlbum)
+            val prefix = srcDir.absolutePath + File.separator
+            val updated = allTracks.map { t ->
+                if (t.path.startsWith(prefix)) {
+                    val rel = t.path.removePrefix(prefix)
+                    val newPath = File(dstDir, rel).absolutePath
+                    overrideStore.moveKey(t.path, newPath)
+                    t.copy(
+                        path = newPath,
+                        folderPath = File(newPath).parentFile?.absolutePath ?: dstDir.absolutePath,
+                        folderName = File(newPath).parentFile?.name ?: cleanName
+                    )
+                } else t
+            }
+            cacheStore.save(updated)
+            MediaScannerConnection.scanFile(context, arrayOf(srcDir.absolutePath, dstDir.absolutePath), null, null)
+            updated
         }
+    }
+
+    suspend fun batchEditTracks(
+        tracks: List<TrackItem>,
+        newTitle: String?,
+        newArtist: String?,
+        newAlbum: String?,
+        newFolderName: String?,
+        removeWords: String?
+    ): Pair<List<TrackItem>, Int> = withContext(Dispatchers.IO) {
+        val cleanNewTitle = newTitle?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanNewArtist = newArtist?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanNewAlbum = newAlbum?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanNewFolder = newFolderName?.trim()?.takeIf { it.isNotEmpty() }?.let(::sanitizeSegment)
+        val stripTerms = removeWords
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?: emptyList()
+
+        val updatedList = mutableListOf<TrackItem>()
+        var changedCount = 0
+
+        for (track in tracks) {
+            var title = cleanNewTitle ?: track.title
+            var artist = cleanNewArtist ?: track.artist
+            var album = cleanNewAlbum ?: track.album
+            var fileNameNoExt = track.file.nameWithoutExtension
+
+            if (stripTerms.isNotEmpty()) {
+                title = stripWords(title, stripTerms).ifBlank { title }
+                artist = stripWords(artist, stripTerms).ifBlank { artist }
+                album = stripWords(album, stripTerms).ifBlank { album }
+                fileNameNoExt = stripWords(fileNameNoExt, stripTerms).ifBlank { fileNameNoExt }
+            }
+
+            val folderTarget = cleanNewFolder ?: track.folderName
+            val res = editTrack(
+                track = track,
+                newBaseFileName = fileNameNoExt,
+                newFolderName = folderTarget,
+                newTitle = title,
+                newArtist = artist,
+                newAlbum = album,
+                newTrackNumber = track.trackNumber
+            )
+            res.onSuccess { updated ->
+                updatedList.add(updated)
+                changedCount++
+            }.onFailure {
+                updatedList.add(track)
+            }
+        }
+        updatedList to changedCount
+    }
+
+    private fun stripWords(input: String, terms: List<String>): String {
+        var out = input
+        for (term in terms) {
+            out = out.replace(Regex(Regex.escape(term), RegexOption.IGNORE_CASE), "")
+        }
+        return out
+            .replace(Regex("\\(\\s*\\)|\\[\\s*\\]"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .trim('-', '_', '.')
+            .trim()
     }
 
     private fun collectAudioFiles(dir: File, out: MutableList<File>) {
@@ -150,8 +265,7 @@ class MusicRepository(private val context: Context) {
             if (child.isDirectory) {
                 collectAudioFiles(child, out)
             } else if (child.isFile && child.length() > 0L) {
-                val ext = child.extension.lowercase()
-                if (ext in audioExtensions) {
+                if (child.extension.lowercase() in audioExtensions) {
                     out.add(child)
                 }
             }
@@ -161,7 +275,8 @@ class MusicRepository(private val context: Context) {
     private fun readTrackMetadata(
         file: File,
         retriever: MediaMetadataRetriever,
-        override: TagOverride?
+        override: TagOverride?,
+        previous: TrackItem?
     ): TrackItem? {
         var title = file.nameWithoutExtension.trim()
         var artist = "Unknown Artist"
@@ -192,15 +307,21 @@ class MusicRepository(private val context: Context) {
             if (override.trackNumber != null) trackNumber = override.trackNumber
         }
 
+        val parent = file.parentFile
         return TrackItem(
             path = file.absolutePath,
             name = file.name,
+            folderPath = parent?.absolutePath ?: "",
+            folderName = parent?.name ?: "Music",
             sizeBytes = file.length(),
             durationMs = durationMs,
             title = title,
             artist = artist,
             album = album,
-            trackNumber = trackNumber
+            trackNumber = trackNumber,
+            dateAddedMs = file.lastModified(),
+            lastPlayedMs = previous?.lastPlayedMs ?: 0L,
+            playCount = previous?.playCount ?: 0
         )
     }
 
@@ -249,9 +370,7 @@ class MusicRepository(private val context: Context) {
         return changes
     }
 
-    suspend fun applyOrganizePlan(
-        changes: List<OrganizeChange>
-    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+    suspend fun applyOrganizePlan(changes: List<OrganizeChange>): Pair<Int, Int> = withContext(Dispatchers.IO) {
         var moved = 0
         var failed = 0
         val toScan = mutableListOf<String>()
@@ -263,7 +382,6 @@ class MusicRepository(private val context: Context) {
                 failed++
                 continue
             }
-
             try {
                 dst.parentFile?.mkdirs()
                 val ok = src.renameTo(dst) || run {
@@ -273,21 +391,15 @@ class MusicRepository(private val context: Context) {
                 if (ok) {
                     moved++
                     val oldLrc = File(src.parentFile, "${src.nameWithoutExtension}.lrc")
-                    if (oldLrc.exists()) {
-                        val newLrc = File(dst.parentFile, "${dst.nameWithoutExtension}.lrc")
-                        oldLrc.renameTo(newLrc)
-                    }
+                    if (oldLrc.exists()) oldLrc.renameTo(File(dst.parentFile, "${dst.nameWithoutExtension}.lrc"))
                     overrideStore.moveKey(src.absolutePath, dst.absolutePath)
                     toScan.add(src.absolutePath)
                     toScan.add(dst.absolutePath)
-                } else {
-                    failed++
-                }
+                } else failed++
             } catch (_: Exception) {
                 failed++
             }
         }
-
         if (toScan.isNotEmpty()) {
             MediaScannerConnection.scanFile(context, toScan.toTypedArray(), null, null)
         }
@@ -310,14 +422,13 @@ class MusicRepository(private val context: Context) {
             for ((hash, dupes) in byHash) {
                 val sorted = dupes.sortedByDescending { it.sizeBytes }
                 val keep = sorted.first()
-                val deletes = sorted.drop(1).map { it.path }.toSet()
                 groups.add(
                     DuplicateGroup(
                         id = "exact_$hash",
                         reason = "Exact identical file",
                         tracks = sorted,
                         keepPath = keep.path,
-                        deletePaths = deletes
+                        deletePaths = sorted.drop(1).map { it.path }.toSet()
                     )
                 )
                 usedPaths.addAll(dupes.map { it.path })
@@ -339,20 +450,18 @@ class MusicRepository(private val context: Context) {
                 if (similar.size > 1) {
                     val sorted = similar.sortedByDescending { it.sizeBytes }
                     val keep = sorted.first()
-                    val deletes = sorted.drop(1).map { it.path }.toSet()
                     groups.add(
                         DuplicateGroup(
                             id = "tag_$key",
                             reason = "Same Artist & Title (different size/format)",
                             tracks = sorted,
                             keepPath = keep.path,
-                            deletePaths = deletes
+                            deletePaths = sorted.drop(1).map { it.path }.toSet()
                         )
                     )
                 }
             }
         }
-
         groups
     }
 
@@ -360,7 +469,6 @@ class MusicRepository(private val context: Context) {
         var deleted = 0
         var failed = 0
         val deletedPaths = mutableListOf<String>()
-
         for (path in paths) {
             val file = File(path)
             if (!file.exists()) continue
@@ -368,11 +476,8 @@ class MusicRepository(private val context: Context) {
                 deleted++
                 deletedPaths.add(path)
                 overrideStore.removeKey(path)
-            } else {
-                failed++
-            }
+            } else failed++
         }
-
         if (deletedPaths.isNotEmpty()) {
             MediaScannerConnection.scanFile(context, deletedPaths.toTypedArray(), null, null)
         }
