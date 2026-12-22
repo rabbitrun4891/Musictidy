@@ -195,7 +195,7 @@ class MusicRepository(private val context: Context) {
         newAlbum: String?,
         newFolderName: String?,
         removeWords: String?
-    ): Pair<List<TrackItem>, Int> = withContext(Dispatchers.IO) {
+    ): Triple<List<TrackItem>, Int, String?> = withContext(Dispatchers.IO) {
         val cleanNewTitle = newTitle?.trim()?.takeIf { it.isNotEmpty() }
         val cleanNewArtist = newArtist?.trim()?.takeIf { it.isNotEmpty() }
         val cleanNewAlbum = newAlbum?.trim()?.takeIf { it.isNotEmpty() }
@@ -208,6 +208,7 @@ class MusicRepository(private val context: Context) {
 
         val updatedList = mutableListOf<TrackItem>()
         var changedCount = 0
+        var lastError: String? = null
 
         for (track in tracks) {
             var title = cleanNewTitle ?: track.title
@@ -222,24 +223,83 @@ class MusicRepository(private val context: Context) {
                 fileNameNoExt = stripWords(fileNameNoExt, stripTerms).ifBlank { fileNameNoExt }
             }
 
-            val folderTarget = cleanNewFolder ?: track.folderName
-            val res = editTrack(
-                track = track,
-                newBaseFileName = fileNameNoExt,
-                newFolderName = folderTarget,
-                newTitle = title,
-                newArtist = artist,
-                newAlbum = album,
-                newTrackNumber = track.trackNumber
-            )
-            res.onSuccess { updated ->
-                updatedList.add(updated)
-                changedCount++
-            }.onFailure {
-                updatedList.add(track)
+            // Always persist tag overrides first so Artist/Title/Album ALWAYS update
+            // even if a file rename or folder move isn't needed or hits a storage quirk.
+            val currentFile = track.file
+            var finalFile = currentFile
+            val wantFolderMove = cleanNewFolder != null && cleanNewFolder != currentFile.parentFile?.name
+            val wantFileRename = stripTerms.isNotEmpty() && fileNameNoExt != currentFile.nameWithoutExtension
+
+            if (wantFolderMove || wantFileRename) {
+                try {
+                    val currentParent = currentFile.parentFile
+                        ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                    val targetParent = if (wantFolderMove && currentParent.parentFile != null) {
+                        File(currentParent.parentFile, cleanNewFolder!!).apply { mkdirs() }
+                    } else {
+                        currentParent
+                    }
+                    var candidate = File(targetParent, "$fileNameNoExt.${track.extension}")
+                    var counter = 1
+                    while (candidate.absolutePath != currentFile.absolutePath && candidate.exists()) {
+                        candidate = File(targetParent, "$fileNameNoExt ($counter).${track.extension}")
+                        counter++
+                    }
+                    if (candidate.absolutePath != currentFile.absolutePath) {
+                        val moved = currentFile.renameTo(candidate) || run {
+                            currentFile.copyTo(candidate, overwrite = false)
+                            currentFile.delete()
+                        }
+                        if (moved) {
+                            finalFile = candidate
+                            val oldLrc = File(currentParent, "${currentFile.nameWithoutExtension}.lrc")
+                            if (oldLrc.exists()) {
+                                oldLrc.renameTo(File(targetParent, "${candidate.nameWithoutExtension}.lrc"))
+                            }
+                            overrideStore.moveKey(currentFile.absolutePath, finalFile.absolutePath)
+                            MediaScannerConnection.scanFile(
+                                context,
+                                arrayOf(currentFile.absolutePath, finalFile.absolutePath),
+                                null,
+                                null
+                            )
+                        } else {
+                            lastError = "Tags saved; could not move ${currentFile.name}"
+                        }
+                    }
+                } catch (e: Exception) {
+                    lastError = "Tags saved; file move skipped (${e.message})"
+                }
             }
+
+            val finalTitle = title.trim().ifBlank { finalFile.nameWithoutExtension }
+            val finalArtist = artist.trim().ifBlank { "Unknown Artist" }
+            val finalAlbum = album.trim().ifBlank { "Unknown Album" }
+
+            overrideStore.saveOverride(
+                finalFile.absolutePath,
+                TagOverride(
+                    title = finalTitle,
+                    artist = finalArtist,
+                    album = finalAlbum,
+                    trackNumber = track.trackNumber
+                )
+            )
+
+            updatedList.add(
+                track.copy(
+                    path = finalFile.absolutePath,
+                    name = finalFile.name,
+                    folderPath = finalFile.parentFile?.absolutePath ?: track.folderPath,
+                    folderName = finalFile.parentFile?.name ?: track.folderName,
+                    title = finalTitle,
+                    artist = finalArtist,
+                    album = finalAlbum
+                )
+            )
+            changedCount++
         }
-        updatedList to changedCount
+        Triple(updatedList, changedCount, lastError)
     }
 
     private fun stripWords(input: String, terms: List<String>): String {

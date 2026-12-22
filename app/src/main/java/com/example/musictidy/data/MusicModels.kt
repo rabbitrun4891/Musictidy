@@ -14,6 +14,7 @@ enum class LibraryCategory(val label: String) {
     FOLDERS("Folders"),
     ALBUMS("Albums"),
     ARTISTS("Artists"),
+    PLAYLISTS("Playlists"),
     RECENTLY_PLAYED("Recently Played"),
     RECENTLY_ADDED("Recently Added")
 }
@@ -88,3 +89,9 @@ data class LyricsPayload(
     val hasMatchedTags: Boolean
         get() = !matchedTitle.isNullOrBlank() || !matchedArtist.isNullOrBlank() || !matchedAlbum.isNullOrBlank()
 }
+
+data class Playlist(
+    val id: String,
+    val name: String,
+    val trackPaths: List<String> = emptyList()
+)

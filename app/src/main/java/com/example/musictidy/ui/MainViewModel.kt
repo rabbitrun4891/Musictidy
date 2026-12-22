@@ -10,6 +10,8 @@ import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
@@ -19,6 +21,8 @@ import com.example.musictidy.data.LyricsPayload
 import com.example.musictidy.data.LyricsRepository
 import com.example.musictidy.data.MusicRepository
 import com.example.musictidy.data.OrganizeChange
+import com.example.musictidy.data.Playlist
+import com.example.musictidy.data.PlaylistStore
 import com.example.musictidy.data.RenamePattern
 import com.example.musictidy.data.TrackGroup
 import com.example.musictidy.data.TrackItem
@@ -45,6 +49,10 @@ data class MainUiState(
     val isScanning: Boolean = false,
     val scannedCount: Int = 0,
     val tracks: List<TrackItem> = emptyList(),
+    val playlists: List<Playlist> = emptyList(),
+    val showAddToPlaylistDialog: Boolean = false,
+    val pendingPlaylistPaths: List<String> = emptyList(),
+    val showCreatePlaylistDialog: Boolean = false,
     val searchQuery: String = "",
     // Playback
     val currentTrack: TrackItem? = null,
@@ -78,8 +86,19 @@ data class MainUiState(
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = MusicRepository(application.applicationContext)
+    private val playlistStore = PlaylistStore(application.applicationContext)
     private val lyricsRepository = LyricsRepository(application.applicationContext)
-    private val player = ExoPlayer.Builder(application.applicationContext).build()
+    private val player = ExoPlayer.Builder(application.applicationContext)
+        .setAudioAttributes(
+            AudioAttributes.Builder()
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .setUsage(C.USAGE_MEDIA)
+                .build(),
+            true
+        )
+        .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_LOCAL)
+        .build()
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
@@ -88,6 +107,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshPermissionState()
 
         // Load persisted library instantly — no rescan needed every launch!
+        val cachedPlaylists = playlistStore.loadAll()
+        _uiState.update { it.copy(playlists = cachedPlaylists) }
         val cached = repository.loadCachedLibrary()
         if (cached.isNotEmpty()) {
             _uiState.update {
@@ -443,7 +464,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (selectedTracks.isEmpty()) return
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, showBatchEditDialog = false, statusMessage = "Updating ${selectedTracks.size} tracks...") }
-            val (updatedList, count) = repository.batchEditTracks(
+            val (updatedList, count, warning) = repository.batchEditTracks(
                 tracks = selectedTracks,
                 newTitle = newTitle,
                 newArtist = newArtist,
@@ -454,14 +475,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val byOldPath = selectedTracks.map { it.path }.zip(updatedList).toMap()
             val newTracks = _uiState.value.tracks.map { byOldPath[it.path] ?: it }
             repository.saveCachedLibrary(newTracks)
+
+            // Update playlists if any file paths changed
+            val pathMap = selectedTracks.map { it.path }.zip(updatedList.map { it.path }).toMap()
+            val updatedPlaylists = _uiState.value.playlists.map { pl ->
+                pl.copy(trackPaths = pl.trackPaths.map { pathMap[it] ?: it })
+            }
+            playlistStore.saveAll(updatedPlaylists)
+
             _uiState.update { state ->
+                val newGroupKey = when {
+                    state.libraryCategory == LibraryCategory.ARTISTS && newArtist.isNotBlank() && state.selectedGroupKey != null -> newArtist.trim()
+                    state.libraryCategory == LibraryCategory.ALBUMS && newAlbum.isNotBlank() && state.selectedGroupKey != null -> newAlbum.trim()
+                    else -> state.selectedGroupKey
+                }
+                val newGroupTitle = if (newGroupKey != state.selectedGroupKey) newGroupKey else state.selectedGroupTitle
                 state.copy(
                     isBusy = false,
                     tracks = newTracks,
+                    playlists = updatedPlaylists,
                     currentTrack = state.currentTrack?.let { byOldPath[it.path] ?: it },
+                    selectedGroupKey = newGroupKey,
+                    selectedGroupTitle = newGroupTitle,
                     organizePlan = repository.buildOrganizePlan(newTracks, state.renamePattern, state.organizeIntoFolders),
                     selectedPaths = emptySet(),
-                    statusMessage = "Updated $count of ${selectedTracks.size} tracks."
+                    statusMessage = "Updated $count tracks." + (if (warning != null) " ($warning)" else "")
                 )
             }
         }
@@ -522,6 +560,98 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    fun openCreatePlaylistDialog() {
+        _uiState.update { it.copy(showCreatePlaylistDialog = true) }
+    }
+
+    fun dismissCreatePlaylistDialog() {
+        _uiState.update { it.copy(showCreatePlaylistDialog = false) }
+    }
+
+    fun createPlaylist(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val newPl = playlistStore.newPlaylist(clean)
+        val updated = _uiState.value.playlists + newPl
+        playlistStore.saveAll(updated)
+        _uiState.update {
+            it.copy(
+                playlists = updated,
+                showCreatePlaylistDialog = false,
+                statusMessage = "Created playlist '${newPl.name}'."
+            )
+        }
+    }
+
+    fun deletePlaylist(playlistId: String) {
+        val updated = _uiState.value.playlists.filterNot { it.id == playlistId }
+        playlistStore.saveAll(updated)
+        _uiState.update { state ->
+            state.copy(
+                playlists = updated,
+                selectedGroupKey = if (state.selectedGroupKey == playlistId) null else state.selectedGroupKey,
+                selectedGroupTitle = if (state.selectedGroupKey == playlistId) null else state.selectedGroupTitle,
+                statusMessage = "Playlist deleted."
+            )
+        }
+    }
+
+    fun openAddToPlaylist(paths: List<String>) {
+        if (paths.isEmpty()) return
+        _uiState.update { it.copy(showAddToPlaylistDialog = true, pendingPlaylistPaths = paths) }
+    }
+
+    fun dismissAddToPlaylist() {
+        _uiState.update { it.copy(showAddToPlaylistDialog = false, pendingPlaylistPaths = emptyList()) }
+    }
+
+    fun addPendingTracksToPlaylist(playlistId: String) {
+        val toAdd = _uiState.value.pendingPlaylistPaths
+        if (toAdd.isEmpty()) return
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id == playlistId) pl.copy(trackPaths = (pl.trackPaths + toAdd).distinct()) else pl
+        }
+        playlistStore.saveAll(updated)
+        val targetName = updated.firstOrNull { it.id == playlistId }?.name ?: "playlist"
+        _uiState.update {
+            it.copy(
+                playlists = updated,
+                showAddToPlaylistDialog = false,
+                pendingPlaylistPaths = emptyList(),
+                selectedPaths = emptySet(),
+                statusMessage = "Added ${toAdd.size} track(s) to '$targetName'."
+            )
+        }
+    }
+
+    fun createPlaylistWithPendingTracks(name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        val toAdd = _uiState.value.pendingPlaylistPaths
+        val newPl = playlistStore.newPlaylist(clean, toAdd)
+        val updated = _uiState.value.playlists + newPl
+        playlistStore.saveAll(updated)
+        _uiState.update {
+            it.copy(
+                playlists = updated,
+                showAddToPlaylistDialog = false,
+                pendingPlaylistPaths = emptyList(),
+                selectedPaths = emptySet(),
+                statusMessage = "Created '${newPl.name}' with ${toAdd.size} track(s)."
+            )
+        }
+    }
+
+    fun removeTrackFromCurrentPlaylist(path: String) {
+        val playlistId = _uiState.value.selectedGroupKey ?: return
+        if (_uiState.value.libraryCategory != LibraryCategory.PLAYLISTS) return
+        val updated = _uiState.value.playlists.map { pl ->
+            if (pl.id == playlistId) pl.copy(trackPaths = pl.trackPaths.filterNot { it == path }) else pl
+        }
+        playlistStore.saveAll(updated)
+        _uiState.update { it.copy(playlists = updated, statusMessage = "Removed from playlist.") }
     }
 
     fun scanLibrary() {

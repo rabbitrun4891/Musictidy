@@ -1,6 +1,7 @@
 package com.example.musictidy.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -52,6 +53,8 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlaylistAdd
+import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.RepeatOne
@@ -109,12 +112,14 @@ import androidx.media3.common.Player
 import com.example.musictidy.data.LibraryCategory
 import com.example.musictidy.data.RenamePattern
 import com.example.musictidy.data.TrackGroup
+import com.example.musictidy.data.Playlist
 import com.example.musictidy.data.TrackItem
 import com.example.musictidy.ui.theme.AccentAmber
 import com.example.musictidy.ui.theme.AccentTeal
 import com.example.musictidy.ui.theme.BadgeAlbums
 import com.example.musictidy.ui.theme.BadgeAllSongs
 import com.example.musictidy.ui.theme.BadgeArtists
+import com.example.musictidy.ui.theme.BadgePlaylists
 import com.example.musictidy.ui.theme.BadgeFolders
 import com.example.musictidy.ui.theme.BadgeRecentAdded
 import com.example.musictidy.ui.theme.BadgeRecentPlayed
@@ -130,8 +135,15 @@ fun MainScreen(viewModel: MainViewModel) {
     val context = LocalContext.current
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = state.selectedTab == TidyTab.LIBRARY && state.libraryCategory != LibraryCategory.HOME) {
-        viewModel.navigateLibraryBack()
+    BackHandler {
+        when {
+            state.selectedTab == TidyTab.LIBRARY && state.libraryCategory != LibraryCategory.HOME ->
+                viewModel.navigateLibraryBack()
+            state.selectedTab != TidyTab.LIBRARY ->
+                viewModel.onTabSelected(TidyTab.LIBRARY)
+            else ->
+                (context as? Activity)?.moveTaskToBack(true)
+        }
     }
 
     val legacyPermLauncher = rememberLauncherForActivityResult(
@@ -155,6 +167,23 @@ fun MainScreen(viewModel: MainViewModel) {
             currentName = group.title,
             onDismiss = viewModel::dismissFolderRename,
             onSave = { newName -> viewModel.saveFolderRename(group, newName) }
+        )
+    }
+
+    if (state.showCreatePlaylistDialog) {
+        CreatePlaylistDialog(
+            onDismiss = viewModel::dismissCreatePlaylistDialog,
+            onCreate = viewModel::createPlaylist
+        )
+    }
+
+    if (state.showAddToPlaylistDialog) {
+        AddToPlaylistDialog(
+            playlists = state.playlists,
+            trackCount = state.pendingPlaylistPaths.size,
+            onDismiss = viewModel::dismissAddToPlaylist,
+            onPickExisting = viewModel::addPendingTracksToPlaylist,
+            onCreateNew = viewModel::createPlaylistWithPendingTracks
         )
     }
 
@@ -278,7 +307,11 @@ fun MainScreen(viewModel: MainViewModel) {
                     onSelectAll = viewModel::selectAllTracks,
                     onClearSelection = viewModel::clearSelection,
                     onOpenBatchEdit = viewModel::openBatchEditor,
-                    onBatchAutoTag = viewModel::autoUpdateSelectedFromLyrics
+                    onBatchAutoTag = viewModel::autoUpdateSelectedFromLyrics,
+                    onBatchAddToPlaylist = { viewModel.openAddToPlaylist(state.selectedPaths.toList()) },
+                    onCreatePlaylist = viewModel::openCreatePlaylistDialog,
+                    onDeletePlaylist = viewModel::deletePlaylist,
+                    onRemoveFromPlaylist = viewModel::removeTrackFromCurrentPlaylist
                 )
 
                 TidyTab.PLAYER -> NowPlayingScreen(
@@ -292,7 +325,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     onToggleLyrics = viewModel::toggleLyricsView,
                     onRefreshLyrics = { viewModel.loadLyricsForCurrent(forceRefresh = true) },
                     onEditTrack = { state.currentTrack?.let(viewModel::openEditor) },
-                    onAutoTagFromLyrics = viewModel::autoUpdateCurrentFromLyrics
+                    onAutoTagFromLyrics = viewModel::autoUpdateCurrentFromLyrics,
+                    onAddCurrentToPlaylist = { state.currentTrack?.let { viewModel.openAddToPlaylist(listOf(it.path)) } }
                 )
 
                 TidyTab.ORGANIZE -> OrganizeScreen(
@@ -331,7 +365,11 @@ private fun PowerampLibraryHost(
     onSelectAll: (List<TrackItem>) -> Unit,
     onClearSelection: () -> Unit,
     onOpenBatchEdit: () -> Unit,
-    onBatchAutoTag: () -> Unit
+    onBatchAutoTag: () -> Unit,
+    onBatchAddToPlaylist: () -> Unit,
+    onCreatePlaylist: () -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onRemoveFromPlaylist: (String) -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -445,6 +483,11 @@ private fun PowerampLibraryHost(
                         }
                     }
                     item {
+                        CategoryRow("Playlists", state.playlists.size, Icons.Default.QueueMusic, BadgePlaylists) {
+                            onOpenCategory(LibraryCategory.PLAYLISTS)
+                        }
+                    }
+                    item {
                         val count = state.tracks.count { it.lastPlayedMs > 0L }
                         CategoryRow("Recently Played", count, Icons.Default.History, BadgeRecentPlayed) {
                             onOpenCategory(LibraryCategory.RECENTLY_PLAYED)
@@ -515,6 +558,47 @@ private fun PowerampLibraryHost(
                 }
             }
 
+            state.selectedGroupKey == null && state.libraryCategory == LibraryCategory.PLAYLISTS -> {
+                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(onClick = onCreatePlaylist, modifier = Modifier.fillMaxWidth()) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("New Playlist")
+                    }
+                    if (state.playlists.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Text("No playlists yet. Tap New Playlist to create one.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(state.playlists, key = { it.id }) { pl ->
+                                val repPath = pl.trackPaths.firstOrNull() ?: ""
+                                var art by remember(repPath) { mutableStateOf<Bitmap?>(null) }
+                                LaunchedEffect(repPath) { if (repPath.isNotBlank()) art = loadThumbnail(repPath) }
+                                Card(
+                                    modifier = Modifier.fillMaxWidth().clickable {
+                                        onOpenGroup(TrackGroup(key = pl.id, title = pl.name, subtitle = "${pl.trackPaths.size} songs", representativeTrackPath = repPath, tracks = emptyList()))
+                                    },
+                                    colors = CardDefaults.cardColors(containerColor = SurfaceCard)
+                                ) {
+                                    Row(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        ArtworkThumb(bitmap = art, sizeDp = 50, isFolder = false)
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(pl.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${pl.trackPaths.size} songs", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        IconButton(onClick = { onDeletePlaylist(pl.id) }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete playlist", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             else -> {
                 val tracksToShow = remember(state.tracks, state.libraryCategory, state.selectedGroupKey) {
                     when {
@@ -524,6 +608,11 @@ private fun PowerampLibraryHost(
                             state.tracks.filter { it.album == state.selectedGroupKey }.sortedBy { it.trackNumber ?: 999 }
                         state.selectedGroupKey != null && state.libraryCategory == LibraryCategory.ARTISTS ->
                             state.tracks.filter { it.artist == state.selectedGroupKey }.sortedBy { it.title.lowercase() }
+                        state.selectedGroupKey != null && state.libraryCategory == LibraryCategory.PLAYLISTS -> {
+                            val pl = state.playlists.firstOrNull { it.id == state.selectedGroupKey }
+                            val byPath = state.tracks.associateBy { it.path }
+                            pl?.trackPaths?.mapNotNull { byPath[it] } ?: emptyList()
+                        }
                         state.libraryCategory == LibraryCategory.RECENTLY_PLAYED ->
                             state.tracks.filter { it.lastPlayedMs > 0L }.sortedByDescending { it.lastPlayedMs }
                         state.libraryCategory == LibraryCategory.RECENTLY_ADDED ->
@@ -543,7 +632,10 @@ private fun PowerampLibraryHost(
                     onSelectAll = onSelectAll,
                     onClearSelection = onClearSelection,
                     onOpenBatchEdit = onOpenBatchEdit,
-                    onBatchAutoTag = onBatchAutoTag
+                    onBatchAutoTag = onBatchAutoTag,
+                    onBatchAddToPlaylist = onBatchAddToPlaylist,
+                    isPlaylistView = state.libraryCategory == LibraryCategory.PLAYLISTS && state.selectedGroupKey != null,
+                    onRemoveFromPlaylist = onRemoveFromPlaylist
                 )
             }
         }
@@ -649,7 +741,11 @@ private fun TrackListSection(
     onSelectAll: (List<TrackItem>) -> Unit,
     onClearSelection: () -> Unit,
     onOpenBatchEdit: () -> Unit,
-    onBatchAutoTag: () -> Unit
+    onBatchAutoTag: () -> Unit,
+    onBatchAddToPlaylist: () -> Unit,
+    onCreatePlaylist: () -> Unit,
+    onDeletePlaylist: (String) -> Unit,
+    onRemoveFromPlaylist: (String) -> Unit
 ) {
     val filtered = remember(tracks, state.searchQuery) {
         val q = state.searchQuery.trim().lowercase()
@@ -698,6 +794,11 @@ private fun TrackListSection(
                             Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text("Auto-Tag")
+                        }
+                        Button(onClick = onBatchAddToPlaylist, modifier = Modifier.weight(1f), enabled = !state.isBusy) {
+                            Icon(Icons.Default.PlaylistAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("List")
                         }
                     }
                 }
@@ -759,6 +860,11 @@ private fun TrackListSection(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+                        if (isPlaylistView) {
+                            IconButton(onClick = { onRemoveFromPlaylist(track.path) }) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove from playlist", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                         }
                         IconButton(onClick = { onEditTrack(track) }) {
                             Icon(Icons.Default.Edit, contentDescription = "Edit track", tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -865,7 +971,8 @@ private fun NowPlayingScreen(
     onToggleLyrics: () -> Unit,
     onRefreshLyrics: () -> Unit,
     onEditTrack: () -> Unit,
-    onAutoTagFromLyrics: () -> Unit
+    onAutoTagFromLyrics: () -> Unit,
+    onAddCurrentToPlaylist: () -> Unit
 ) {
     val track = state.currentTrack
     val bgBrush = Brush.verticalGradient(colors = listOf(Color(0xFF151C24), BgBlack, BgBlack))
@@ -890,6 +997,9 @@ private fun NowPlayingScreen(
             )
             Row {
                 if (track != null) {
+                    IconButton(onClick = onAddCurrentToPlaylist) {
+                        Icon(Icons.Default.PlaylistAdd, contentDescription = "Add to playlist", tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     IconButton(onClick = onEditTrack) {
                         Icon(Icons.Default.Edit, contentDescription = "Edit track", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -1225,6 +1335,68 @@ private fun BatchEditDialog(
             TextButton(onClick = { onApply(title, artist, album, folderName, removeWords) }) {
                 Text("Apply", color = AccentTeal)
             }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun CreatePlaylistDialog(
+    onDismiss: () -> Unit,
+    onCreate: (String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New Playlist") },
+        text = {
+            OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Playlist Name") }, singleLine = true)
+        },
+        confirmButton = {
+            TextButton(onClick = { onCreate(name) }) { Text("Create", color = AccentTeal) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun AddToPlaylistDialog(
+    playlists: List<Playlist>,
+    trackCount: Int,
+    onDismiss: () -> Unit,
+    onPickExisting: (String) -> Unit,
+    onCreateNew: (String) -> Unit
+) {
+    var newName by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add $trackCount track(s) to Playlist") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                playlists.forEach { pl ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth().clickable { onPickExisting(pl.id) },
+                        colors = CardDefaults.cardColors(containerColor = SurfaceElevated)
+                    ) {
+                        Text(
+                            text = "${pl.name} (${pl.trackPaths.size})",
+                            modifier = Modifier.padding(12.dp),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = newName,
+                    onValueChange = { newName = it },
+                    label = { Text("Or create new playlist") },
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (newName.isNotBlank()) onCreateNew(newName) else onDismiss() }
+            ) { Text(if (newName.isNotBlank()) "Create & Add" else "Done", color = AccentTeal) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
