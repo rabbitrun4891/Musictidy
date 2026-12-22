@@ -21,7 +21,7 @@ class LibraryCacheStore(context: Context) {
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val path = obj.optString("path").ifBlank { continue }
+                    val path = obj.optString("path"); if (path.isBlank()) continue
                     add(
                         TrackItem(
                             path = path,
